@@ -14,6 +14,8 @@ const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 //   "pages": [ { "page": 1, "serienummer": "0003275775", "kundenr": "0080001234" }, ... ]
 // }
 //
+// Valgfrit i begge: "offsetDownCm": 7, "offsetLeftCm": 1  (standard: 7 cm ned, 1 cm til venstre)
+//
 // Body (fast tekst – uden opslag):
 // { "pdfBase64": "...", "stamps": [ { "page": 1, "text": "..." } ], "defaultText": "..." }
 //
@@ -226,6 +228,12 @@ function buildText(opslag, serienummer) {
 // --------------------------------------------------
 const MARGIN = 18;
 const PAD = 4;
+const CM = 28.3465;               // 1 cm i PDF-punkter
+
+// Placering: øverst til højre, flyttet ned og til venstre.
+// Kan overstyres pr. kald med offsetDownCm / offsetLeftCm i body.
+const DEFAULT_DOWN_CM = 7;
+const DEFAULT_LEFT_CM = 1;
 
 function safeText(font, text) {
     return Array.from(String(text || ''))
@@ -235,7 +243,7 @@ function safeText(font, text) {
         .trim();
 }
 
-function drawStamp(page, font, text) {
+function drawStamp(page, font, text, offset) {
     const { width, height } = page.getSize();
     const maxW = width - MARGIN * 2 - PAD * 2;
 
@@ -249,8 +257,10 @@ function drawStamp(page, font, text) {
 
     const boxW = font.widthOfTextAtSize(t, size) + PAD * 2;
     const boxH = size + PAD * 2;
-    const x = Math.max(MARGIN, width - MARGIN - boxW);
-    const y = height - MARGIN - boxH;
+    const downPt = (offset?.downCm ?? DEFAULT_DOWN_CM) * CM;
+    const leftPt = (offset?.leftCm ?? DEFAULT_LEFT_CM) * CM;
+    const x = Math.max(MARGIN, width - MARGIN - boxW - leftPt);
+    const y = Math.max(MARGIN, height - MARGIN - boxH - downPt);
 
     page.drawRectangle({
         x, y, width: boxW, height: boxH,
@@ -309,12 +319,14 @@ app.http('stampIfsReport', {
             }
 
             const defaultText = body.defaultText ? String(body.defaultText) : null;
+            const num = v => (v === undefined || v === null || v === '' || !Number.isFinite(Number(v))) ? undefined : Number(v);
+            const offset = { downCm: num(body.offsetDownCm), leftCm: num(body.offsetLeftCm) };
             const stampedPages = [];
             pdfPages.forEach((page, i) => {
                 const n = i + 1;
                 const text = safeText(font, perPage.get(n) || defaultText || '');
                 if (!text) return;
-                drawStamp(page, font, text);
+                drawStamp(page, font, text, offset);
                 stampedPages.push(n);
             });
 
