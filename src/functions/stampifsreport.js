@@ -1,5 +1,6 @@
 const { app } = require('@azure/functions');
 const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
+const pdfParse = require('pdf-parse');
 
 // ==================================================
 // stampIfsReport
@@ -19,7 +20,10 @@ const { PDFDocument, StandardFonts, rgb } = require('pdf-lib');
 // Body (fast tekst – uden opslag):
 // { "pdfBase64": "...", "stamps": [ { "page": 1, "text": "..." } ], "defaultText": "..." }
 //
-// Svar: { ok, pdfBase64, pageCount, stampedPages, opslag: { kundenr, kontrakter, serviceaftaler, fejl } }
+// Svar: { ok, pdfBase64, pageCount, stampedPages, tekster, farver, noter, opslag: { kundenr, kontrakter, serviceaftaler, farver, fejl } }
+//
+// Stemplet får kontraktens farve fra kundelistens farvetabel (baggrund + sort/hvid tekst).
+// Er note-feltet ("Notes"/"Noter") udfyldt, tegnes en rød ramme om det. Slås fra med "markNotes": false.
 //
 // App settings (samme værdier som HerrupPortal):
 //   KL_DV_URL, DV_TENANT_ID, DV_CLIENT_ID, DV_CLIENT_SECRET
@@ -30,7 +34,8 @@ const T = {
     aftale:      'cr1eb_lch_serviceaftalers',
     aftaletekst: 'cr1eb_lch_serviceaftaler_aftalerteksts',
     aftaletekstId: 'cr1eb_lch_serviceaftaler_aftalertekstid',
-    vareopslag:  '_cr1eb_lch_vareopslag_value'
+    vareopslag:  '_cr1eb_lch_vareopslag_value',
+    farve:       'cr1eb_lch_serviceaftaler_kontraktfarves'
 };
 
 // --------------------------------------------------
@@ -124,10 +129,30 @@ const isoToday = () => new Date().toISOString().slice(0, 10);
 const dk = iso => (iso && /^\d{4}-\d{2}-\d{2}/.test(iso)) ? `${iso.slice(8, 10)}-${iso.slice(5, 7)}-${iso.slice(0, 4)}` : '';
 
 // --------------------------------------------------
+// Kontraktfarver (samme tabel som kundelisten)
+// { "master a5": "#1d4ed8", ... }  – caches 5 min
+// --------------------------------------------------
+let farveCache = { at: 0, map: null };
+const HEX = /^#[0-9a-f]{6}$/i;
+
+async function loadFarver() {
+    if (farveCache.map && Date.now() - farveCache.at < 5 * 60 * 1000) return farveCache.map;
+    const rows = await dvGet(`${T.farve}?$select=cr1eb_lch_name,cr1eb_lch_farve`);
+    const map = {};
+    for (const r of rows) {
+        const k = String(r.cr1eb_lch_name || '').trim().toLowerCase();
+        const f = String(r.cr1eb_lch_farve || '').trim();
+        if (k && HEX.test(f)) map[k] = f.toLowerCase();
+    }
+    farveCache = { at: Date.now(), map };
+    return map;
+}
+
+// --------------------------------------------------
 // Opslag
 // --------------------------------------------------
 async function lookup(kundenr, pages) {
-    const res = { kundenr: null, kontrakter: {}, serviceaftaler: [], fejl: null };
+    const res = { kundenr: null, kontrakter: {}, serviceaftaler: [], farver: {}, fejl: null };
 
     // 1. Maskinkontrakter ud fra serienumre
     const serials = pages.map(p => p.serienummer).filter(Boolean);
@@ -153,6 +178,14 @@ async function lookup(kundenr, pages) {
         const p = byStripped.get(stripZeros(sn));
         res.kontrakter[sn] = p ? String(p.cr1eb_lch_kontrakt || '').trim() : '';
     }
+
+    // Farver til de fundne kontrakter (fejler stille – så bruges standardfarven)
+    try {
+        const alle = await loadFarver();
+        for (const k of Object.values(res.kontrakter)) {
+            if (k && alle[k.toLowerCase()]) res.farver[k] = alle[k.toLowerCase()];
+        }
+    } catch { /* ingen farver */ }
 
     // 2. Kundenummer: fra PDF'en, ellers fra produktet
     const candidates = [
@@ -206,9 +239,10 @@ async function lookup(kundenr, pages) {
     return res;
 }
 
-function buildText(opslag, serienummer) {
+function buildStamp(opslag, serienummer) {
     const parts = [];
     const k = serienummer ? opslag.kontrakter[serienummer] : '';
+    const farve = k ? (opslag.farver?.[k] || null) : null;
     if (k) parts.push(`Kontrakt: ${k}`);
 
     const sa = opslag.serviceaftaler
@@ -220,7 +254,7 @@ function buildText(opslag, serienummer) {
         .filter(Boolean);
     if (sa.length) parts.push(`Serviceaftale: ${[...new Set(sa)].join(', ')}`);
 
-    return parts.length ? parts.join(' | ') : 'Ingen kontrakt / serviceaftale';
+    return { text: parts.length ? parts.join(' | ') : 'Ingen kontrakt / serviceaftale', farve };
 }
 
 // --------------------------------------------------
@@ -243,7 +277,17 @@ function safeText(font, text) {
         .trim();
 }
 
-function drawStamp(page, font, text, offset) {
+function hexToRgb(hex) {
+    const n = parseInt(String(hex).slice(1), 16);
+    return { r: ((n >> 16) & 255) / 255, g: ((n >> 8) & 255) / 255, b: (n & 255) / 255 };
+}
+
+// Sort eller hvid tekst afhængigt af baggrundens lysstyrke (som i kundelisten)
+function textOn(c) {
+    return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) > 0.6 ? rgb(0.067, 0.094, 0.153) : rgb(1, 1, 1);
+}
+
+function drawStamp(page, font, text, offset, farve) {
     const { width, height } = page.getSize();
     const maxW = width - MARGIN * 2 - PAD * 2;
 
@@ -262,11 +306,98 @@ function drawStamp(page, font, text, offset) {
     const x = Math.max(MARGIN, width - MARGIN - boxW - leftPt);
     const y = Math.max(MARGIN, height - MARGIN - boxH - downPt);
 
-    page.drawRectangle({
-        x, y, width: boxW, height: boxH,
-        color: rgb(1, 1, 1), borderColor: rgb(0.75, 0, 0), borderWidth: 1, opacity: 0.9
+    // Med kontraktfarve: farvet baggrund som i kundelisten. Ellers hvid med rød kant.
+    let bg = rgb(1, 1, 1), border = rgb(0.75, 0, 0), fg = rgb(0.75, 0, 0);
+    if (farve && HEX.test(farve)) {
+        const c = hexToRgb(farve);
+        bg = rgb(c.r, c.g, c.b);
+        border = rgb(c.r * 0.7, c.g * 0.7, c.b * 0.7);
+        fg = textOn(c);
+    }
+
+    page.drawRectangle({ x, y, width: boxW, height: boxH, color: bg, borderColor: border, borderWidth: 1 });
+    page.drawText(t, { x: x + PAD, y: y + PAD + 1, size, font, color: fg });
+}
+
+// --------------------------------------------------
+// Note-feltet: find "Notes"/"Noter" og teksten under det ud fra tekstens
+// placering på siden, og tegn en rød ramme om det, hvis der står noget.
+// --------------------------------------------------
+const norm = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+const NOTE_HEADINGS = ['notes', 'noter'];
+const STOP_HEADINGS = [
+    'customer', 'kunde', 'customer name', 'kundenavn', 'customer contact', 'kundekontakt',
+    'product', 'produkt', 'parts used', 'brugte dele', 'parts returned', 'dele returneres',
+    'labour and expenses', 'labour and expense', 'arbejdskraft og udgifter',
+    'signature name', 'signature date', 'unable to sign', 'unwilling to sign'
+];
+
+function isStop(str) {
+    const n = norm(str);
+    return STOP_HEADINGS.includes(n)
+        || /^service order:/.test(n)
+        || /^\(utc/.test(n)
+        || /^[a-zæøå.\- ]+a\/s$/.test(n);
+}
+
+// Tekststykker med placering pr. side: [{ str, x, y, w, h }]
+async function textItemsPerPage(buffer) {
+    const pages = [];
+    let counter = 0;
+    await pdfParse(buffer, {
+        pagerender: async pageData => {
+            const idx = Number.isInteger(pageData.pageIndex) ? pageData.pageIndex : counter;
+            counter++;
+            const tc = await pageData.getTextContent();
+            pages[idx] = tc.items
+                .filter(it => String(it.str || '').trim())
+                .map(it => {
+                    const t = it.transform || [1, 0, 0, 1, 0, 0];
+                    const h = Math.abs(it.height || t[3] || 8) || 8;
+                    return { str: it.str, x: t[4], y: t[5], w: it.width || 0, h };
+                });
+            return '';
+        }
     });
-    page.drawText(t, { x: x + PAD, y: y + PAD + 1, size, font, color: rgb(0.75, 0, 0) });
+    return pages;
+}
+
+function findNoteBox(items) {
+    if (!items?.length) return null;
+    const head = items.find(i => NOTE_HEADINGS.includes(norm(i.str)));
+    if (!head) return null;
+
+    // Alt under overskriften, øverst først
+    const below = items
+        .filter(i => i !== head && i.y < head.y - 1)
+        .sort((a, b) => b.y - a.y);
+
+    const content = [];
+    let lastY = head.y;
+    for (const it of below) {
+        if (isStop(it.str)) break;
+        // Stort lodret spring = feltet er slut
+        if (lastY - it.y > Math.max(40, it.h * 3.5)) break;
+        content.push(it);
+        lastY = it.y;
+    }
+    if (!content.length) return null;
+
+    const all = [head, ...content];
+    const xMin = Math.min(...all.map(i => i.x));
+    const xMax = Math.max(...all.map(i => i.x + i.w));
+    const yTop = Math.max(...all.map(i => i.y + i.h));
+    const yBot = Math.min(...content.map(i => i.y)) - 2;
+    return { x: xMin, y: yBot, w: Math.max(20, xMax - xMin), h: yTop - yBot, linjer: content.length };
+}
+
+function drawNoteBox(page, box) {
+    const P = 5;
+    page.drawRectangle({
+        x: box.x - P, y: box.y - P, width: box.w + P * 2, height: box.h + P * 2,
+        borderColor: rgb(0.86, 0, 0), borderWidth: 2
+    });
 }
 
 // --------------------------------------------------
@@ -294,7 +425,7 @@ app.http('stampIfsReport', {
                 for (const s of body.stamps) {
                     const n = parseInt(s?.page, 10);
                     const t = String(s?.text || '').trim();
-                    if (n >= 1 && n <= pdfPages.length && t) perPage.set(n, t);
+                    if (n >= 1 && n <= pdfPages.length && t) perPage.set(n, { text: t, farve: s?.farve || null });
                 }
             } else {
                 const pages = (Array.isArray(body.pages) ? body.pages : [])
@@ -314,7 +445,7 @@ app.http('stampIfsReport', {
                 }
 
                 if (!opslag.fejl) {
-                    for (const p of pages) perPage.set(p.page, buildText(opslag, p.serienummer));
+                    for (const p of pages) perPage.set(p.page, buildStamp(opslag, p.serienummer));
                 }
             }
 
@@ -324,13 +455,33 @@ app.http('stampIfsReport', {
             const stampedPages = [];
             pdfPages.forEach((page, i) => {
                 const n = i + 1;
-                const text = safeText(font, perPage.get(n) || defaultText || '');
+                const st = perPage.get(n) || (defaultText ? { text: defaultText, farve: null } : null);
+                const text = safeText(font, st?.text || '');
                 if (!text) return;
-                drawStamp(page, font, text, offset);
+                drawStamp(page, font, text, offset, st.farve);
                 stampedPages.push(n);
             });
 
-            const out = stampedPages.length ? await pdfDoc.save() : null;
+            // Rød ramme om udfyldte note-felter (slås fra med "markNotes": false)
+            const noter = {};
+            if (body.markNotes !== false) {
+                try {
+                    const itemsPerPage = await textItemsPerPage(Buffer.from(body.pdfBase64, 'base64'));
+                    pdfPages.forEach((page, i) => {
+                        const box = findNoteBox(itemsPerPage[i]);
+                        if (box) {
+                            drawNoteBox(page, box);
+                            noter[i + 1] = box.linjer;
+                        }
+                    });
+                } catch (e) {
+                    context.error('Note-markering fejlede:', e);
+                    noter.fejl = e.message;
+                }
+            }
+
+            const changed = stampedPages.length || Object.keys(noter).some(k => k !== 'fejl');
+            const out = changed ? await pdfDoc.save() : null;
 
             return {
                 status: 200,
@@ -338,7 +489,9 @@ app.http('stampIfsReport', {
                     ok: true,
                     pageCount: pdfPages.length,
                     stampedPages,
-                    tekster: Object.fromEntries(perPage),
+                    tekster: Object.fromEntries([...perPage].map(([k, v]) => [k, v.text])),
+                    farver: Object.fromEntries([...perPage].map(([k, v]) => [k, v.farve])),
+                    noter,
                     opslag,
                     pdfBase64: out ? Buffer.from(out).toString('base64') : body.pdfBase64
                 }
