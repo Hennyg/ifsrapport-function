@@ -5,8 +5,8 @@ const pdfParse = require('pdf-parse');
 // ==================================================
 // stampIfsReport
 // Slår kontrakt (pr. maskine) og aktive serviceaftaler (pr. kunde) op i
-// Kundeliste-miljøet i Dataverse og skriver dem øverst til højre på hver
-// besøgsside i PDF'en.
+// Kundeliste-miljøet i Dataverse. Kun kontrakten skrives øverst til højre på
+// hver besøgsside i PDF'en (serviceaftaler er slået fra – se MED_SERVICEAFTALER).
 //
 // Body (opslag):
 // {
@@ -28,6 +28,10 @@ const pdfParse = require('pdf-parse');
 // App settings (samme værdier som HerrupPortal):
 //   KL_DV_URL, DV_TENANT_ID, DV_CLIENT_ID, DV_CLIENT_SECRET
 // ==================================================
+
+// Skal serviceaftaler med i stemplet? false = kun "Kontrakt: …" / "Ingen kontrakt".
+// Når den er false, slås serviceaftaler heller ikke op i Dataverse.
+const MED_SERVICEAFTALER = false;
 
 const T = {
     produkt:     'cr1eb_lch_kundeprodukts',
@@ -194,8 +198,12 @@ async function lookup(kundenr, pages) {
         ...produkter.map(p => String(p.cr1eb_lch_kundenr || '').trim())
     ].filter(Boolean);
 
-    // 3. Aktive serviceaftaler
-    if (candidates.length) {
+    // 3. Aktive serviceaftaler (kun når de skal med i stemplet)
+    if (!MED_SERVICEAFTALER) {
+        res.kundenr = produkter.find(p => p.cr1eb_lch_kundenr)?.cr1eb_lch_kundenr
+            || kundenrVariants(kundenr)[1]
+            || null;
+    } else if (candidates.length) {
         const aftaler = await dvGetIn(
             T.aftale,
             `cr1eb_lch_kundenr,cr1eb_lch_varenr,cr1eb_lch_startdato,cr1eb_lch_enddato,${T.vareopslag}`,
@@ -252,9 +260,10 @@ function buildStamp(opslag, serienummer) {
             return a.enddato ? `${navn} (til ${dk(a.enddato)})` : navn;
         })
         .filter(Boolean);
-    if (sa.length) parts.push(`Serviceaftale: ${[...new Set(sa)].join(', ')}`);
+    if (MED_SERVICEAFTALER && sa.length) parts.push(`Serviceaftale: ${[...new Set(sa)].join(', ')}`);
 
-    return { text: parts.length ? parts.join(' | ') : 'Ingen kontrakt / serviceaftale', farve };
+    const tom = MED_SERVICEAFTALER ? 'Ingen kontrakt / serviceaftale' : 'Ingen kontrakt';
+    return { text: parts.length ? parts.join(' | ') : tom, farve };
 }
 
 // --------------------------------------------------
