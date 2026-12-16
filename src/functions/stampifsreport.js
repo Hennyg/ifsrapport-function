@@ -8,6 +8,10 @@ const pdfParse = require('pdf-parse');
 // Kundeliste-miljøet i Dataverse. Kun kontrakten skrives øverst til højre på
 // hver besøgsside i PDF'en (serviceaftaler er slået fra – se MED_SERVICEAFTALER).
 //
+// Stemplet har to linjer:
+//   Kontrakt: <kontrakt>      ("Ingen" hvis maskinen ikke har kontrakt)
+//   Garanti: <dd-mm-åååå>     ("Garanti indtil" fra kundeprodukt – "Ingen" hvis tom)
+//
 // Body (opslag):
 // {
 //   "pdfBase64": "...",
@@ -156,7 +160,7 @@ async function loadFarver() {
 // Opslag
 // --------------------------------------------------
 async function lookup(kundenr, pages) {
-    const res = { kundenr: null, kontrakter: {}, serviceaftaler: [], farver: {}, fejl: null };
+    const res = { kundenr: null, kontrakter: {}, garanti: {}, serviceaftaler: [], farver: {}, fejl: null };
 
     // 1. Maskinkontrakter ud fra serienumre
     const serials = pages.map(p => p.serienummer).filter(Boolean);
@@ -165,7 +169,7 @@ async function lookup(kundenr, pages) {
     if (allVariants.length) {
         produkter = await dvGetIn(
             T.produkt,
-            'cr1eb_lch_serienr,cr1eb_lch_kontrakt,cr1eb_lch_kundenr,cr1eb_lch_aktiv',
+            'cr1eb_lch_serienr,cr1eb_lch_kontrakt,cr1eb_lch_kundenr,cr1eb_lch_aktiv,cr1eb_lch_garantiudloeb',
             'cr1eb_lch_serienr',
             allVariants
         );
@@ -181,6 +185,7 @@ async function lookup(kundenr, pages) {
     for (const sn of serials) {
         const p = byStripped.get(stripZeros(sn));
         res.kontrakter[sn] = p ? String(p.cr1eb_lch_kontrakt || '').trim() : '';
+        res.garanti[sn]    = p ? String(p.cr1eb_lch_garantiudloeb || '').slice(0, 10) : '';
     }
 
     // Farver til de fundne kontrakter (fejler stille – så bruges standardfarven)
@@ -248,22 +253,28 @@ async function lookup(kundenr, pages) {
 }
 
 function buildStamp(opslag, serienummer) {
-    const parts = [];
-    const k = serienummer ? opslag.kontrakter[serienummer] : '';
+    const k = serienummer ? (opslag.kontrakter[serienummer] || '') : '';
+    const g = serienummer ? (opslag.garanti?.[serienummer] || '') : '';
     const farve = k ? (opslag.farver?.[k] || null) : null;
-    if (k) parts.push(`Kontrakt: ${k}`);
 
-    const sa = opslag.serviceaftaler
-        .map(a => {
-            const navn = a.servicetype || a.varenr;
-            if (!navn) return '';
-            return a.enddato ? `${navn} (til ${dk(a.enddato)})` : navn;
-        })
-        .filter(Boolean);
-    if (MED_SERVICEAFTALER && sa.length) parts.push(`Serviceaftale: ${[...new Set(sa)].join(', ')}`);
+    const lines = [
+        `Kontrakt: ${k || 'Ingen'}`,
+        `Garanti: ${g ? dk(g) : 'Ingen'}`
+    ];
 
-    const tom = MED_SERVICEAFTALER ? 'Ingen kontrakt / serviceaftale' : 'Ingen kontrakt';
-    return { text: parts.length ? parts.join(' | ') : tom, farve };
+    if (MED_SERVICEAFTALER) {
+        const sa = opslag.serviceaftaler
+            .map(a => {
+                const navn = a.servicetype || a.varenr;
+                if (!navn) return '';
+                return a.enddato ? `${navn} (til ${dk(a.enddato)})` : navn;
+            })
+            .filter(Boolean);
+        if (sa.length) lines.push(`Serviceaftale: ${[...new Set(sa)].join(', ')}`);
+    }
+
+    // Linjer adskilles med \n – drawStamp tegner én linje pr. række
+    return { text: lines.join('\n'), farve };
 }
 
 // --------------------------------------------------
@@ -280,10 +291,11 @@ const DEFAULT_LEFT_CM = 1;
 
 function safeText(font, text) {
     return Array.from(String(text || ''))
-        .map(ch => { try { font.encodeText(ch); return ch; } catch { return '?'; } })
+        .map(ch => { if (ch === '\n') return ch; try { font.encodeText(ch); return ch; } catch { return '?'; } })
         .join('')
-        .replace(/[\r\n\t]+/g, ' ')
-        .trim();
+        .replace(/\r/g, '')
+        .replace(/\t/g, ' ')
+        .split('\n').map(l => l.trim()).filter(Boolean).join('\n');
 }
 
 function hexToRgb(hex) {
@@ -299,17 +311,23 @@ function textOn(c) {
 function drawStamp(page, font, text, offset, farve) {
     const { width, height } = page.getSize();
     const maxW = width - MARGIN * 2 - PAD * 2;
+    let lines = String(text).split('\n').filter(Boolean);
+    const widest = s => Math.max(...lines.map(l => font.widthOfTextAtSize(l, s)));
 
-    // Mindre skrift ved lang tekst (10 → 7 pt), derefter afkortning
+    // Mindre skrift ved lang tekst (10 → 7 pt), derefter afkortning pr. linje
     let size = 10;
-    while (size > 7 && font.widthOfTextAtSize(text, size) > maxW) size -= 0.5;
-    let t = text;
-    while (t.length > 4 && font.widthOfTextAtSize(t, size) > maxW) t = t.slice(0, -2);
-    if (t !== text) t = t.slice(0, -1) + '…';
-    try { font.encodeText(t); } catch { t = t.replace('…', '...'); }
+    while (size > 7 && widest(size) > maxW) size -= 0.5;
+    lines = lines.map(l => {
+        let t = l;
+        while (t.length > 4 && font.widthOfTextAtSize(t, size) > maxW) t = t.slice(0, -2);
+        if (t !== l) t = t.slice(0, -1) + '…';
+        try { font.encodeText(t); } catch { t = t.replace('…', '...'); }
+        return t;
+    });
 
-    const boxW = font.widthOfTextAtSize(t, size) + PAD * 2;
-    const boxH = size + PAD * 2;
+    const lineH = size * 1.25;
+    const boxW = widest(size) + PAD * 2;
+    const boxH = lineH * (lines.length - 1) + size + PAD * 2;
     const downPt = (offset?.downCm ?? DEFAULT_DOWN_CM) * CM;
     const leftPt = (offset?.leftCm ?? DEFAULT_LEFT_CM) * CM;
     const x = Math.max(MARGIN, width - MARGIN - boxW - leftPt);
@@ -325,7 +343,11 @@ function drawStamp(page, font, text, offset, farve) {
     }
 
     page.drawRectangle({ x, y, width: boxW, height: boxH, color: bg, borderColor: border, borderWidth: 1 });
-    page.drawText(t, { x: x + PAD, y: y + PAD + 1, size, font, color: fg });
+    // Øverste linje først
+    lines.forEach((t, i) => {
+        const ty = y + boxH - PAD - size + 1 - i * lineH;
+        page.drawText(t, { x: x + PAD, y: ty, size, font, color: fg });
+    });
 }
 
 // --------------------------------------------------
