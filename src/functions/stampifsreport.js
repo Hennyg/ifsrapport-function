@@ -136,6 +136,24 @@ function kundenrVariants(nr) {
 const isoToday = () => new Date().toISOString().slice(0, 10);
 const dk = iso => (iso && /^\d{4}-\d{2}-\d{2}/.test(iso)) ? `${iso.slice(8, 10)}-${iso.slice(5, 7)}-${iso.slice(0, 4)}` : '';
 
+// Garantidato kan ligge i flere formater (dato-kolonne, tekst "dd-mm-åååå",
+// "d/m/åååå", "dd.mm.åååå" eller et Excel-serienummer fra importen).
+// Returnerer altid "dd-mm-åååå" – eller den rå værdi, hvis den ikke kan tolkes.
+function fmtGaranti(v) {
+    const s = String(v ?? '').trim();
+    if (!s) return '';
+    const p2 = n => String(n).padStart(2, '0');
+    let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);                  // 2027-03-04[T…]
+    if (m) return `${p2(m[3])}-${p2(m[2])}-${m[1]}`;
+    m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);              // 04-03-2027, 4/3/2027, 04.03.2027
+    if (m) return `${p2(m[1])}-${p2(m[2])}-${m[3]}`;
+    if (/^\d{5}(\.\d+)?$/.test(s)) {                                   // Excel-serienummer, fx 46450
+        const d = new Date(Date.UTC(1899, 11, 30) + Math.floor(Number(s)) * 86400000);
+        return `${p2(d.getUTCDate())}-${p2(d.getUTCMonth() + 1)}-${d.getUTCFullYear()}`;
+    }
+    return s;
+}
+
 // --------------------------------------------------
 // Kontraktfarver (samme tabel som kundelisten)
 // { "master a5": "#1d4ed8", ... }  – caches 5 min
@@ -185,7 +203,7 @@ async function lookup(kundenr, pages) {
     for (const sn of serials) {
         const p = byStripped.get(stripZeros(sn));
         res.kontrakter[sn] = p ? String(p.cr1eb_lch_kontrakt || '').trim() : '';
-        res.garanti[sn]    = p ? String(p.cr1eb_lch_garantiudloeb || '').slice(0, 10) : '';
+        res.garanti[sn]    = p ? fmtGaranti(p.cr1eb_lch_garantiudloeb) : '';
     }
 
     // Farver til de fundne kontrakter (fejler stille – så bruges standardfarven)
@@ -259,7 +277,7 @@ function buildStamp(opslag, serienummer) {
 
     const lines = [
         `Kontrakt: ${k || 'Ingen'}`,
-        `Garanti: ${g ? dk(g) : 'Ingen'}`
+        `Garanti: ${g || 'Ingen'}`
     ];
 
     if (MED_SERVICEAFTALER) {
